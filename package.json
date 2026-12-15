@@ -1,0 +1,80 @@
+{
+  "$schema": "https://raw.githubusercontent.com/raycast/extensions/main/schema.json",
+  "type": "module",
+  "name": "guacamole",
+  "title": "Guacamole",
+  "description": "Connect to Apache Guacamole hosts (RDP, SSH, VNC, Telnet, Kubernetes) from Raycast, with TOTP MFA, multiple instances stored in the macOS Keychain, and recently used hosts.",
+  "icon": "icon.png",
+  "author": "michael_ishri",
+  "categories": ["Productivity", "Developer Tools"],
+  "license": "MIT",
+  "keywords": ["guacamole", "rdp", "ssh", "vnc", "remote desktop", "mfa", "totp"],
+  "commands": [
+    {
+      "name": "connect",
+      "title": "Connect to Host",
+      "subtitle": "Guacamole",
+      "description": "Browse and connect to hosts on your Guacamole instances. Recent hosts appear first; authentication (including TOTP) is handled in Raycast and the session opens in your browser.",
+      "mode": "view",
+      "icon": "icon.png"
+    },
+    {
+      "name": "recent-hosts",
+      "title": "Recent Hosts",
+      "subtitle": "Guacamole",
+      "description": "Jump straight back into hosts you connected to recently.",
+      "mode": "view",
+      "icon": "icon.png"
+    },
+    {
+      "name": "manage-instances",
+      "title": "Manage Instances",
+      "subtitle": "Guacamole",
+      "description": "Add, edit, or remove Guacamole instances. Passwords and session tokens are stored in the macOS Keychain, never in Raycast LocalStorage.",
+      "mode": "view",
+      "icon": "icon.png"
+    }
+  ],
+  "preferences": [
+    {
+      "name": "browserApp",
+      "title": "Browser",
+      "description": "Browser to open Guacamole sessions in. Leave unset to use the system default browser.",
+      "type": "appPicker",
+      "required": false
+    },
+    {
+      "name": "confirmBeforeLaunch",
+      "title": "Confirm Before Launch",
+      "description": "Ask for confirmation before opening a session in the browser.",
+      "type": "checkbox",
+      "label": "Confirm before opening a session",
+      "required": false,
+      "default": false
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^2.16.2",
+    "react": "^19.3.1"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "^2.2.0",
+    "@types/node": "^26.6.5",
+    "@types/react": "^19.3.0",
+    "eslint": "^9.39.0",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  },
+  "scripts": {
+    "build": "ray build -e dist",
+    "dev": "ray develop",
+    "lint": "ray lint",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "publish": "npx @raycast/api@latest publish manual"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
