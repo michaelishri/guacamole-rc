@@ -6,9 +6,20 @@
   "description": "Connect to Apache Guacamole hosts (RDP, SSH, VNC, Telnet, Kubernetes) from Raycast, with TOTP MFA, multiple instances stored in the macOS Keychain, and recently used hosts.",
   "icon": "icon.png",
   "author": "michael_ishri",
-  "categories": ["Productivity", "Developer Tools"],
+  "categories": [
+    "Productivity",
+    "Developer Tools"
+  ],
   "license": "MIT",
-  "keywords": ["guacamole", "rdp", "ssh", "vnc", "remote desktop", "mfa", "totp"],
+  "keywords": [
+    "guacamole",
+    "rdp",
+    "ssh",
+    "vnc",
+    "remote desktop",
+    "mfa",
+    "totp"
+  ],
   "commands": [
     {
       "name": "connect",
@@ -60,11 +71,38 @@
   "devDependencies": {
     "@raycast/eslint-config": "^2.2.0",
     "@types/node": "^26.6.5",
-    "@types/react": "^19.3.0",
-    "eslint": "^9.39.0",
-    "prettier": "^3.6.2",
+    "@types/react": "^19.3.3",
+    "eslint": "^10.16.0",
+    "prettier": "^3.10.2",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "vite": "8.4.1",
+    "@oclif/plugin-help": "7.0.10",
+    "@oclif/core": {
+      "minimatch": "11.0.10"
+    },
+    "eslint": {
+      "minimatch": "11.0.10"
+    },
+    "@eslint/config-array": {
+      "minimatch": "11.0.10"
+    },
+    "@typescript-eslint/typescript-estree": {
+      ".": "8.75.0",
+      "minimatch": "11.0.10"
+    },
+    "typescript-eslint": "8.75.0",
+    "@typescript-eslint/eslint-plugin": "8.75.0",
+    "@typescript-eslint/parser": "8.75.0",
+    "@typescript-eslint/project-service": "8.75.0",
+    "@typescript-eslint/scope-manager": "8.75.0",
+    "@typescript-eslint/tsconfig-utils": "8.75.0",
+    "@typescript-eslint/type-utils": "8.75.0",
+    "@typescript-eslint/types": "8.75.0",
+    "@typescript-eslint/utils": "8.75.0",
+    "@typescript-eslint/visitor-keys": "8.75.0"
   },
   "scripts": {
     "build": "ray build -e dist",
