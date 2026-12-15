@@ -22,9 +22,11 @@ import {
   attemptLogin,
   attemptLoginWithTotpCode,
   fetchTargets,
+  uniqueSources,
   validateCachedToken,
   type LoginOutcome,
 } from "../lib/guac/auth";
+import { logError, logInfo } from "../lib/log";
 import { GuacClient } from "../lib/guac/client";
 import { buildClientUrl, buildHomeUrl } from "../lib/guac/deeplink";
 import { GuacApiError, scrubSecrets } from "../lib/guac/errors";
@@ -106,6 +108,8 @@ export default function ConnectView({
   const [isLoading, setIsLoading] = useState(true);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<string>("default");
+  const [activeDataSources, setActiveDataSources] = useState<string[]>([]);
+  const [fetchError, setFetchError] = useState<string | undefined>(undefined);
   const [loginError, setLoginError] = useState<string | undefined>(undefined);
   const [totpError, setTotpError] = useState<string | undefined>(undefined);
   const [pending, setPending] = useState<PendingLogin | null>(null);
@@ -178,6 +182,9 @@ export default function ConnectView({
   }
 
   async function startSession(next: GuacInstance): Promise<void> {
+    logInfo(
+      `startSession instance=${next.name} base=${next.baseUrl} authType=${next.authType}`,
+    );
     if (activeInstanceIdRef.current === next.id && phase === "list") return;
     activeInstanceIdRef.current = next.id;
     setSelectedInstanceId(next.id);
@@ -185,6 +192,7 @@ export default function ConnectView({
     setIsLoading(true);
     setLoginError(undefined);
     setTotpError(undefined);
+    setFetchError(undefined);
     setPending(null);
     await instanceStore.setLastInstanceId(next.id).catch(() => {});
     const client = new GuacClient(next.baseUrl);
@@ -195,6 +203,9 @@ export default function ConnectView({
       .catch(() => undefined);
     const tokenUsername = session?.username ?? next.username;
     const cached = await safeGetToken(next.id, tokenUsername);
+    logInfo(
+      `startSession cachedToken=${cached ? "present" : "none"} sessionDataSource=${session?.dataSource ?? "(none)"} sessionSources=[${(session?.availableDataSources ?? []).join(",")}]`,
+    );
     if (cached) {
       const outcome = await validateCachedToken(client, cached);
       if (outcome.status === "ok") {
@@ -223,6 +234,9 @@ export default function ConnectView({
 
     // 2) Keychain password?
     const savedPassword = await safeGetPassword(next.id, next.username);
+    logInfo(
+      `startSession keychainPassword=${savedPassword ? "present" : "none"} username=${next.username}`,
+    );
     if (savedPassword) {
       await doPasswordLogin(
         next,
@@ -261,14 +275,20 @@ export default function ConnectView({
       .setSession({
         instanceId: inst.id,
         dataSource: token.dataSource,
+        availableDataSources: token.availableDataSources,
         username,
         obtainedAt: Date.now(),
       })
       .catch(() => {});
 
+    logInfo(
+      `finishLogin username=${username} dataSource=${token.dataSource} availableDataSources=[${token.availableDataSources.join(",")}] keychainPasswordSaved=${savedToKeychain}`,
+    );
     setPending(null);
     setAuthToken(token.authToken);
     setDataSource(token.dataSource);
+    setActiveDataSources(uniqueSources(token));
+    setFetchError(undefined);
     setPhase("list");
     setLoginError(undefined);
     setTotpError(undefined);
@@ -289,25 +309,35 @@ export default function ConnectView({
     token: TokenResponse,
   ): Promise<void> {
     setIsLoading(true);
+    logInfo(
+      `loadTargets start instance=${inst.name} username=${token.username} sources=[${uniqueSources(token).join(",")}]`,
+    );
     try {
       const [list, recentList] = await Promise.all([
-        fetchTargets(client, token.authToken, token.dataSource),
+        fetchTargets(client, token),
         recentStore.list(inst.id),
       ]);
+      logInfo(
+        `loadTargets done targets=${list.length} recents=${recentList.length}`,
+      );
+      setFetchError(undefined);
       setTargets(list);
       setRecents(recentList);
     } catch (err) {
+      logError("loadTargets failed", err);
       if (err instanceof GuacApiError && err.isInvalidCredentials) {
         await safeDeleteToken(inst.id, token.username || inst.username);
         setAuthToken(null);
         setLoginError("Your Guacamole session expired. Sign in again.");
         setPhase("login");
       } else {
+        const message =
+          err instanceof Error ? scrubSecrets(err.message) : "Unknown error";
+        setFetchError(message);
         await showToast({
           style: Toast.Style.Failure,
           title: "Could not load hosts",
-          message:
-            err instanceof Error ? scrubSecrets(err.message) : "Unknown error",
+          message,
         });
         setTargets([]);
         setRecents(await recentStore.list(inst.id));
@@ -325,6 +355,9 @@ export default function ConnectView({
     fromKeychain: boolean,
     wasTotpAttempt: boolean,
   ): Promise<void> {
+    logInfo(
+      `handleOutcome status=${outcome.status} wasTotpAttempt=${wasTotpAttempt} username=${creds.username}`,
+    );
     switch (outcome.status) {
       case "ok":
         await finishLogin(inst, outcome.token, {
@@ -479,6 +512,9 @@ export default function ConnectView({
     }
     await recentStore.record(inst.id, target);
     setRecents(await recentStore.list(inst.id));
+    logInfo(
+      `connectTo instance=${inst.name} target=${target.name} protocol=${target.protocol} type=${target.type} dataSource=${target.dataSource || dataSource} id=${target.id}`,
+    );
     const url = buildClientUrl(inst.baseUrl, authToken, {
       id: target.id,
       type: target.type,
@@ -860,8 +896,12 @@ export default function ConnectView({
       recents.length === 0 ? (
         <List.EmptyView
           icon={Icon.Warning}
-          title="No hosts returned"
-          description="Guacamole returned no connections for this account. Check the account's permissions in Guacamole, then reload."
+          title={fetchError ? "Couldn't load hosts" : "No hosts returned"}
+          description={
+            fetchError
+              ? `Loading hosts from ${instance.name} failed: ${fetchError}\n\nData sources queried: ${activeDataSources.join(", ") || dataSource}. Full details are in the 'npm run dev' console (lines prefixed [guacamole]).`
+              : `Guacamole returned 0 connections for ${instance.username} across data source(s): ${activeDataSources.join(", ") || dataSource}. Check in the Guacamole web UI that this account can see connections, and that connections exist under those data sources — then reload. Details are in the 'npm run dev' console ([guacamole] lines).`
+          }
           actions={
             <ActionPanel>
               <Action

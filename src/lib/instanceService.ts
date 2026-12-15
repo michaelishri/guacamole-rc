@@ -88,6 +88,7 @@ export async function saveInstance(
       await instances.setSession({
         instanceId: instance.id,
         dataSource: outcome.token.dataSource,
+        availableDataSources: outcome.token.availableDataSources,
         username: outcome.token.username || instance.username,
         obtainedAt: Date.now(),
       });

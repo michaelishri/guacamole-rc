@@ -1,4 +1,5 @@
 import { GuacApiError, parseApiErrorBody } from "./errors";
+import { logError, logInfo } from "../log";
 import type {
   GuacConnection,
   GuacConnectionGroup,
@@ -82,13 +83,21 @@ export class GuacClient {
    * re-validate an existing token (the webapp's updateCurrentToken flow).
    */
   async requestToken(params: Record<string, string>): Promise<TokenResponse> {
+    // Log parameter NAMES only — never values (password/token/TOTP code).
+    logInfo(
+      `POST /api/tokens keys=[${Object.keys(params).join(",")}] base=${this.baseUrl}`,
+    );
     const body = new URLSearchParams(params).toString();
     const response = await this.request("/api/tokens", {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body,
     });
-    if (!response.ok) throw await this.toError(response);
+    if (!response.ok) {
+      const err = await this.toError(response);
+      logError("POST /api/tokens failed", err);
+      throw err;
+    }
     const data = (await response.json()) as Partial<TokenResponse>;
     if (!data.authToken) {
       throw new GuacApiError(
@@ -97,10 +106,19 @@ export class GuacClient {
         "Guacamole returned no auth token.",
       );
     }
+    const dataSource = data.dataSource ?? "default";
+    const availableDataSources = parseAvailableDataSources(
+      data.availableDataSources,
+      dataSource,
+    );
+    logInfo(
+      `POST /api/tokens OK username=${data.username ?? params.username ?? ""} dataSource=${dataSource} availableDataSources=[${availableDataSources.join(",")}]`,
+    );
     return {
       authToken: data.authToken,
       username: data.username ?? params.username ?? "",
-      dataSource: data.dataSource ?? "default",
+      dataSource,
+      availableDataSources,
     };
   }
 
@@ -123,8 +141,16 @@ export class GuacClient {
         headers: this.authHeaders(token),
       },
     );
-    if (!response.ok) throw await this.toError(response);
-    return parseKeyedList<GuacConnection>(await response.json());
+    if (!response.ok) {
+      const err = await this.toError(response);
+      logError(`GET connections failed dataSource=${dataSource}`, err);
+      throw err;
+    }
+    const connections = parseKeyedList<GuacConnection>(await response.json());
+    logInfo(
+      `GET connections dataSource=${dataSource} count=${connections.length}`,
+    );
+    return connections;
   }
 
   async listConnectionGroups(
@@ -137,8 +163,16 @@ export class GuacClient {
         headers: this.authHeaders(token),
       },
     );
-    if (!response.ok) throw await this.toError(response);
-    return parseKeyedList<GuacConnectionGroup>(await response.json());
+    if (!response.ok) {
+      const err = await this.toError(response);
+      logError(`GET connectionGroups failed dataSource=${dataSource}`, err);
+      throw err;
+    }
+    const groups = parseKeyedList<GuacConnectionGroup>(await response.json());
+    logInfo(
+      `GET connectionGroups dataSource=${dataSource} count=${groups.length}`,
+    );
+    return groups;
   }
 
   /** Best-effort logout: revoke the token server-side. Never throws. */
@@ -167,6 +201,27 @@ export class GuacClient {
       return false;
     }
   }
+}
+
+/**
+ * Normalize the token response's availableDataSources: keep strings,
+ * dedupe, and guarantee the authenticating dataSource is included so
+ * callers always have at least one source to query.
+ */
+export function parseAvailableDataSources(
+  raw: unknown,
+  primary: string,
+): string[] {
+  const list: string[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string" && item && !list.includes(item)) {
+        list.push(item);
+      }
+    }
+  }
+  if (primary && !list.includes(primary)) list.unshift(primary);
+  return list.length ? list : [primary || "default"];
 }
 
 /**

@@ -28,6 +28,7 @@ describe("GuacClient.requestToken", () => {
       authToken: "ABC123",
       username: "alice",
       dataSource: "postgresql",
+      availableDataSources: ["postgresql"],
     });
     expect(fetchFn.mock.calls[0][0]).toBe("https://guac.example.com/guacamole/api/tokens");
   });
@@ -48,6 +49,20 @@ describe("GuacClient.requestToken", () => {
     const err = await client.requestToken({ username: "a", password: "b" }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(GuacApiError);
     expect((err as GuacApiError).totpField()?.name).toBe("guac-totp");
+  });
+
+  it("parses availableDataSources from the token response", async () => {
+    const fetchFn = vi.fn(async () =>
+      jsonResponse(200, {
+        authToken: "T",
+        username: "alice",
+        dataSource: "ldap",
+        availableDataSources: ["ldap", "postgresql"],
+      }),
+    );
+    const client = new GuacClient("https://guac.example.com", fetchFn as never);
+    const token = await client.requestToken({ username: "alice", password: "pw" });
+    expect(token.availableDataSources).toEqual(["ldap", "postgresql"]);
   });
 
   it("attemptLoginWithTotpCode adds guac-totp to the form body", async () => {

@@ -1,5 +1,6 @@
 import { GuacApiError, scrubSecrets, TOTP_PARAMETER_NAME } from "./errors";
 import { flattenTargets } from "./flatten";
+import { logError, logInfo, logWarn } from "../log";
 import type { GuacClient } from "./client";
 import type { FlatTarget, TokenResponse } from "../../types";
 
@@ -52,9 +53,12 @@ export async function attemptLogin(
 ): Promise<LoginOutcome> {
   try {
     const token = await client.requestToken({ username, password, ...extra });
+    logInfo(`attemptLogin OK username=${token.username}`);
     return { status: "ok", token };
   } catch (err) {
-    return classify(err);
+    const outcome = classify(err);
+    logInfo(`attemptLogin outcome=${outcome.status} username=${username}`);
+    return outcome;
   }
 }
 
@@ -76,20 +80,75 @@ export async function validateCachedToken(
 ): Promise<LoginOutcome> {
   try {
     const validated = await client.reauthenticate(token);
+    logInfo(`validateCachedToken OK username=${validated.username}`);
     return { status: "ok", token: validated };
   } catch (err) {
-    return classify(err);
+    const outcome = classify(err);
+    logInfo(`validateCachedToken outcome=${outcome.status}`);
+    return outcome;
   }
 }
 
+/**
+ * Load connectable targets from EVERY data source available to the
+ * session — not just the authenticating one. (The Guacamole webapp
+ * does the same via getAvailableDataSources(); querying only the
+ * authenticating provider returns zero hosts whenever connections
+ * live under a different provider, e.g. LDAP auth + JDBC database.)
+ *
+ * A source that errors is logged and skipped if at least one other
+ * source answered; if every source fails, the first error is thrown
+ * so the UI can show a real failure instead of an empty list.
+ */
 export async function fetchTargets(
   client: GuacClient,
-  token: string,
-  dataSource: string,
+  token: TokenResponse,
 ): Promise<FlatTarget[]> {
-  const [connections, groups] = await Promise.all([
-    client.listConnections(token, dataSource),
-    client.listConnectionGroups(token, dataSource).catch(() => []),
-  ]);
-  return flattenTargets(connections, groups, dataSource);
+  const sources = uniqueSources(token);
+  logInfo(
+    `fetchTargets username=${token.username} sources=[${sources.join(",")}]`,
+  );
+  const all: FlatTarget[] = [];
+  const errors: unknown[] = [];
+  let answered = 0;
+
+  for (const dataSource of sources) {
+    try {
+      const [connections, groups] = await Promise.all([
+        client.listConnections(token.authToken, dataSource),
+        client
+          .listConnectionGroups(token.authToken, dataSource)
+          .catch((err) => {
+            logWarn(
+              `connectionGroups unavailable dataSource=${dataSource}`,
+              err,
+            );
+            return [];
+          }),
+      ]);
+      answered += 1;
+      const flat = flattenTargets(connections, groups, dataSource);
+      logInfo(
+        `fetchTargets dataSource=${dataSource} connections=${connections.length} targets=${flat.length}`,
+      );
+      all.push(...flat);
+    } catch (err) {
+      errors.push(err);
+      logError(`fetchTargets source failed dataSource=${dataSource}`, err);
+    }
+  }
+
+  if (answered === 0 && errors.length) throw errors[0];
+  logInfo(
+    `fetchTargets total=${all.length} sourcesAnswered=${answered}/${sources.length}`,
+  );
+  return all;
+}
+
+export function uniqueSources(token: TokenResponse): string[] {
+  const out: string[] = [];
+  for (const ds of [token.dataSource, ...(token.availableDataSources ?? [])]) {
+    if (ds && !out.includes(ds)) out.push(ds);
+  }
+  return out.length ? out : ["default"];
 }

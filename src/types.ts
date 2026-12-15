@@ -32,8 +32,14 @@ export interface GuacInstance {
 /** Non-secret session metadata persisted in LocalStorage. */
 export interface SessionRecord {
   instanceId: string;
-  /** Data source returned by POST /api/tokens, e.g. "postgresql". */
+  /** Authenticating data source returned by POST /api/tokens, e.g. "postgresql". */
   dataSource: string;
+  /**
+   * All data sources available to the user (may include sources other
+   * than the authenticating one, e.g. LDAP auth + PostgreSQL connections).
+   * Connections must be queried per source in this list.
+   */
+  availableDataSources?: string[];
   username: string;
   obtainedAt: number;
 }
@@ -127,4 +133,11 @@ export interface TokenResponse {
   authToken: string;
   username: string;
   dataSource: string;
+  /**
+   * Every data source available to this session. The authenticating
+   * provider (`dataSource`) may expose no connections at all while
+   * another listed source (e.g. the JDBC provider) holds them all —
+   * the Guacamole webapp queries connections across all of these.
+   */
+  availableDataSources: string[];
 }

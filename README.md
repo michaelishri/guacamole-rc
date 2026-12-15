@@ -44,6 +44,14 @@ Instances using Duo or single sign-on (OIDC/SAML/CAS) redirect fields are detect
 - macOS with Raycast (the Keychain integration uses macOS `security`, so this extension is macOS-only).
 - A reachable Apache Guacamole 1.5/1.6 webapp. For TOTP, the server needs the `guacamole-auth-totp` extension over database authentication, per the upstream manual.
 
+## Troubleshooting
+
+Run `npm run dev` in a terminal — the extension logs every step to that console with a `[guacamole]` prefix (API calls with parameter names only, login outcome, data sources queried, per-source connection counts, and full errors). Passwords, TOTP codes, and tokens are never logged.
+
+- **"No hosts returned" after sign-in** — the empty-state message names the data sources that were queried. Connections are loaded from _every_ data source in the token response's `availableDataSources` (e.g. an LDAP-authenticated user may have connections under the PostgreSQL source). If it still shows 0, check in the Guacamole web UI that the account actually has connections/permissions, and compare against the `[guacamole] GET connections ... count=` lines in the dev console.
+- **"Couldn't load hosts"** — the underlying API error (status/type/message) is shown on the empty state and in the console.
+- **Hosts show for browsing but a connection won't open** — check the `[guacamole] connectTo ...` line for the target's data source; deep links are built per-source.
+
 ## Development
 
 ```sh
