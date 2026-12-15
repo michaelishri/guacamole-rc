@@ -56,3 +56,4 @@ npm run lint
 
 Core logic (Guacamole client, auth classification, deep-link encoding, stores) is UI-independent and covered by unit tests with injected fetch/store/secrets.
 # guacamole-rc
+# guacamole-rc
