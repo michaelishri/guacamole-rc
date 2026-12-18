@@ -2,7 +2,7 @@
   "$schema": "https://raw.githubusercontent.com/raycast/extensions/main/schema.json",
   "type": "module",
   "name": "guacamole",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "title": "Guacamole",
   "description": "Connect to Apache Guacamole hosts (RDP, SSH, VNC, Telnet, Kubernetes) from Raycast, with TOTP MFA, multiple instances stored in the macOS Keychain, and recently used hosts.",
   "icon": "icon.png",

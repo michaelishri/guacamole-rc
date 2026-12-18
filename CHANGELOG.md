@@ -1,5 +1,10 @@
 # Guacamole Changelog
 
+## 1.0.1 — 2026-12-18
+
+- Connect now opens on an instance picker when the previous instance's session expired, instead of immediately demanding that instance's TOTP code; recent hosts from any instance can be picked and connect automatically after sign-in
+- Switch Instance escape hatch on every sign-in screen (login, TOTP, enrollment, redirect)
+
 ## 1.0.0 — 2026-12-18
 
 First release.
