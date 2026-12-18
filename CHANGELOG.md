@@ -1,5 +1,9 @@
 # Guacamole Changelog
 
+## 1.0.3 — 2026-12-18
+
+- Fixed TOTP prompts being shown for the wrong instance (and failing) when switching instances while a sign-in was still in flight; stale sign-in attempts are now discarded instead of overwriting the current instance's screens
+
 ## 1.0.2 — 2026-12-18
 
 Maintenance re-release of 1.0.1; no functional changes.
