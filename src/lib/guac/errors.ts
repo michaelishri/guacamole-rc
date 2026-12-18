@@ -55,8 +55,10 @@ export class GuacApiError extends Error {
 
   /**
    * True when the TOTP field carries enrollment material (secret/QR):
-   * the account has no confirmed TOTP key yet and must enroll in the
-   * browser — the plugin must not try to complete enrollment itself (v1).
+   * the account has no confirmed TOTP key yet. Completing enrollment
+   * is supported in-extension: show the material, then retry the
+   * login with a code from the newly added authenticator entry —
+   * the server confirms the key on that same attempt.
    */
   isTotpEnrollment(): boolean {
     const field = this.totpField();

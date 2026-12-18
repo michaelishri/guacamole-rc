@@ -10,8 +10,9 @@ import type { FlatTarget, TokenResponse } from "../../types";
  * The server drives TOTP: a password-only attempt on a TOTP-protected
  * instance fails with INSUFFICIENT_CREDENTIALS + a GUAC_TOTP_CODE field,
  * and the retry simply adds `guac-totp=<code>` to the same form body
- * (same username/password). Enrollment (field carries a secret) and
- * REDIRECT fields (Duo/SSO) are diverted to the browser instead.
+ * (same username/password). Enrollment (field carries a secret) is
+ * completed by the UI presenting that material and retrying with a
+ * code; REDIRECT fields (Duo/SSO) are diverted to the browser.
  */
 export type LoginOutcome =
   | { status: "ok"; token: TokenResponse }

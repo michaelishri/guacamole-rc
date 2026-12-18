@@ -5,7 +5,7 @@
 3. Optionally enter your password. It is stored in the **macOS Keychain** — never in Raycast storage — so reconnects need no typing. Leave it off if you prefer to be prompted each session.
 4. Run **Connect to Host**, search for a host, and press Enter. If your instance uses TOTP, you'll be asked for the current authenticator code right after sign-in.
 
-If Guacamole says TOTP enrollment is required, finish enrollment once in your browser (scan the QR code there), then connect normally.
+If Guacamole says TOTP enrollment is required, Connect shows the enrollment QR code and secret: add the account to your authenticator app (scan or type the secret), then confirm with the current code. Canceling and signing in again generates a new secret, so finish the entry you started or delete it from your app.
 
 ### Duo / SSO instances
 

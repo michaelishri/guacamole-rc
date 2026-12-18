@@ -38,16 +38,22 @@ import type {
   RecentConnection,
   TokenResponse,
 } from "../types";
+import EnrollmentView from "./EnrollmentView";
 import InstanceForm from "./InstanceForm";
 import LoginForm from "./LoginForm";
 import TotpForm from "./TotpForm";
+import {
+  enrollmentFromField,
+  enrollmentPresence,
+} from "../lib/guac/enrollment";
 
 interface ExtensionPreferences {
   browserApp?: Application;
   confirmBeforeLaunch?: boolean;
 }
 
-type Phase = "list" | "login" | "totp" | "enrollment" | "redirect";
+type Phase =
+  "list" | "login" | "totp" | "enrollment" | "enrollment-confirm" | "redirect";
 
 interface PendingLogin {
   username: string;
@@ -88,7 +94,8 @@ function timeAgo(ts: number): string {
 /**
  * Main Connect flow + auth state machine:
  * cached token → Keychain password → (TOTP prompt) → host list.
- * Enrollment and REDIRECT (Duo/SSO) outcomes divert to the browser.
+ * First-time TOTP enrollment is completed in-extension (material
+ * view → confirm code); REDIRECT (Duo/SSO) diverts to the browser.
  */
 export default function ConnectView({
   recentsOnly = false,
@@ -117,6 +124,9 @@ export default function ConnectView({
   const [enrollmentField, setEnrollmentField] = useState<
     ExpectedField | undefined
   >(undefined);
+  const [enrollmentError, setEnrollmentError] = useState<string | undefined>(
+    undefined,
+  );
 
   const activeInstanceIdRef = useRef<string>("");
   const instance = instances?.find((i) => i.id === selectedInstanceId);
@@ -193,6 +203,8 @@ export default function ConnectView({
     setLoginError(undefined);
     setTotpError(undefined);
     setFetchError(undefined);
+    setEnrollmentField(undefined);
+    setEnrollmentError(undefined);
     setPending(null);
     await instanceStore.setLastInstanceId(next.id).catch(() => {});
     const client = new GuacClient(next.baseUrl);
@@ -285,6 +297,8 @@ export default function ConnectView({
       `finishLogin username=${username} dataSource=${token.dataSource} availableDataSources=[${token.availableDataSources.join(",")}] keychainPasswordSaved=${savedToKeychain}`,
     );
     setPending(null);
+    setEnrollmentField(undefined);
+    setEnrollmentError(undefined);
     setAuthToken(token.authToken);
     setDataSource(token.dataSource);
     setActiveDataSources(uniqueSources(token));
@@ -354,9 +368,10 @@ export default function ConnectView({
     creds: PendingLogin,
     fromKeychain: boolean,
     wasTotpAttempt: boolean,
+    enrollmentAttempt = false,
   ): Promise<void> {
     logInfo(
-      `handleOutcome status=${outcome.status} wasTotpAttempt=${wasTotpAttempt} username=${creds.username}`,
+      `handleOutcome status=${outcome.status} wasTotpAttempt=${wasTotpAttempt} enrollmentAttempt=${enrollmentAttempt} username=${creds.username}`,
     );
     switch (outcome.status) {
       case "ok":
@@ -366,18 +381,44 @@ export default function ConnectView({
           password: creds.password,
           remember: creds.remember,
         });
+        if (enrollmentAttempt) {
+          await showToast({
+            style: Toast.Style.Success,
+            title: "TOTP enrollment complete",
+            message: `${inst.name} — future sign-ins will ask for a code.`,
+          });
+        }
         return;
       case "needs-totp":
+        if (enrollmentAttempt) {
+          // Not expected (a code was submitted); keep the user in the
+          // confirm form rather than dropping enrollment context.
+          setEnrollmentError(
+            "Guacamole asked for a code again. Enter a fresh code from the app entry you just added.",
+          );
+          setPhase("enrollment-confirm");
+          setIsLoading(false);
+          return;
+        }
         setPending(creds);
         setTotpError(undefined);
         setPhase("totp");
         setIsLoading(false);
         return;
-      case "enrollment-required":
-        setEnrollmentField(outcome.error.totpField());
+      case "enrollment-required": {
+        // Keep the accepted first-factor credentials in memory so the
+        // confirm attempt can resubmit them with the enrollment code.
+        setPending(creds);
+        const field = outcome.error.totpField();
+        setEnrollmentField(field);
+        setEnrollmentError(undefined);
+        logInfo(
+          `enrollment material ${enrollmentPresence(enrollmentFromField(field, creds.username))}`,
+        );
         setPhase("enrollment");
         setIsLoading(false);
         return;
+      }
       case "redirect":
         setRedirectUrl(outcome.url);
         setPhase("redirect");
@@ -385,6 +426,13 @@ export default function ConnectView({
         return;
       case "invalid": {
         setIsLoading(false);
+        if (enrollmentAttempt) {
+          setEnrollmentError(
+            "That code didn't work — it may have expired or already been used. Enter a fresh code; the QR/secret on the previous screen is still valid.",
+          );
+          setPhase("enrollment-confirm");
+          return;
+        }
         if (wasTotpAttempt) {
           setTotpError(
             "That code didn't work — it may have expired or already been used. Enter a fresh code from your authenticator app.",
@@ -420,7 +468,13 @@ export default function ConnectView({
           title: "Sign-in failed",
           message: scrubSecrets(outcome.error.message),
         });
-        if (wasTotpAttempt) {
+        if (enrollmentAttempt) {
+          // Wrong enrollment codes come back as generic errors
+          // (e.g. "Provided TOTP code is not valid"), not
+          // INVALID_CREDENTIALS — stay in the confirm form.
+          setEnrollmentError(scrubSecrets(outcome.error.message));
+          setPhase("enrollment-confirm");
+        } else if (wasTotpAttempt) {
           setTotpError(scrubSecrets(outcome.error.message));
           setPhase("totp");
         } else {
@@ -441,6 +495,7 @@ export default function ConnectView({
     remember: boolean,
     totpCode: string | undefined,
     fromKeychain = false,
+    enrollmentAttempt = false,
   ): Promise<void> {
     setIsLoading(true);
     const creds: PendingLogin = { username, password, remember };
@@ -454,6 +509,7 @@ export default function ConnectView({
       creds,
       fromKeychain,
       Boolean(totpCode),
+      enrollmentAttempt,
     );
   }
 
@@ -674,34 +730,53 @@ export default function ConnectView({
   }
 
   if (instance && phase === "enrollment") {
-    const issuer = enrollmentField?.issuer
-      ? ` (${enrollmentField.issuer})`
-      : "";
+    const info = enrollmentFromField(enrollmentField, pending?.username);
     return (
-      <Detail
-        markdown={[
-          `# TOTP enrollment required — ${instance.name}`,
-          "",
-          `Your account${issuer} has not finished enrolling an authenticator device yet. Enrollment changes only when the code is confirmed, so the plugin can't complete it for you.`,
-          "",
-          "Open Guacamole in your browser, sign in, scan the QR code with your authenticator app, and enter the code there. Then come back and connect normally.",
-        ].join("\n")}
-        actions={
-          <ActionPanel>
-            <Action.OpenInBrowser
-              title="Enroll in Browser"
-              url={buildHomeUrl(instance.baseUrl)}
-            />
-            <Action
-              title="Back to Sign-In"
-              icon={Icon.ArrowLeft}
-              onAction={() => {
-                setEnrollmentField(undefined);
-                setPhase("login");
-              }}
-            />
-          </ActionPanel>
-        }
+      <EnrollmentView
+        instance={instance}
+        info={info}
+        onConfirm={() => {
+          setEnrollmentError(undefined);
+          setPhase("enrollment-confirm");
+        }}
+        onCancel={() => {
+          // Abandoning enrollment: the next password-only sign-in
+          // makes Guacamole generate a fresh secret, invalidating
+          // anything scanned from this screen.
+          setPending(null);
+          setEnrollmentField(undefined);
+          setEnrollmentError(undefined);
+          setPhase("login");
+        }}
+      />
+    );
+  }
+
+  if (instance && phase === "enrollment-confirm" && pending) {
+    const info = enrollmentFromField(enrollmentField, pending.username);
+    return (
+      <TotpForm
+        mode="enroll"
+        digits={info.digits}
+        instance={instance}
+        username={pending.username}
+        errorMessage={enrollmentError}
+        onSubmit={async (code) => {
+          await doPasswordLogin(
+            instance,
+            new GuacClient(instance.baseUrl),
+            pending.username,
+            pending.password,
+            pending.remember,
+            code,
+            false,
+            true,
+          );
+        }}
+        onCancel={() => {
+          setEnrollmentError(undefined);
+          setPhase("enrollment");
+        }}
       />
     );
   }

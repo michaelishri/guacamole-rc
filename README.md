@@ -17,7 +17,7 @@ Connect to [Apache Guacamole](https://guacamole.apache.org/) hosts (RDP, SSH, VN
 
 ### TOTP enrollment
 
-If your account hasn't enrolled an authenticator yet, Guacamole requires enrollment in the browser first (scan the QR code there). The extension detects this and sends you to the browser instead of trying to enroll for you. After enrolling once, TOTP codes are asked for right inside Raycast every time a fresh session is needed.
+If your account hasn't enrolled an authenticator yet, Connect guides you through enrollment in Raycast: it shows the QR code (and the secret key / setup URI for manual entry), you add the account to your authenticator app, then enter the current code to confirm — Guacamole confirms the key on that same login. A wrong code can be retried with a fresh one; the same QR/secret stays valid. If you cancel and sign in again, Guacamole generates a new secret (delete the half-added app entry). Enrolling in the browser still works too. Afterwards, TOTP codes are asked for right inside Raycast every time a fresh session is needed.
 
 ### Duo / SSO instances
 

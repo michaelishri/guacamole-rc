@@ -13,6 +13,11 @@ import type { GuacInstance } from "../types";
  * INSUFFICIENT_CREDENTIALS with a GUAC_TOTP_CODE field. Codes are
  * single-use with a short (default 30s) window — submit promptly,
  * and request a fresh code from your authenticator app on retry.
+ *
+ * mode="enroll" is the confirmation step of first-time enrollment:
+ * same submission mechanics (the server confirms the key when the
+ * code verifies), different wording, and cancel returns to the
+ * enrollment material instead of abandoning sign-in.
  */
 export default function TotpForm({
   instance,
@@ -20,26 +25,33 @@ export default function TotpForm({
   errorMessage,
   onSubmit,
   onCancel,
+  mode = "verify",
+  digits = 6,
 }: {
   instance: GuacInstance;
   username: string;
   errorMessage?: string;
   onSubmit: (code: string) => void | Promise<void>;
   onCancel: () => void;
+  mode?: "verify" | "enroll";
+  digits?: number;
 }) {
+  const enroll = mode === "enroll";
+  const placeholder =
+    digits === 8 ? "12345678" : digits === 7 ? "1234567" : "123456";
   return (
     <Form
       actions={
         <ActionPanel>
           <Action.SubmitForm
-            title="Verify & Sign in"
+            title={enroll ? "Confirm Enrollment & Sign in" : "Verify & Sign in"}
             icon={Icon.Lock}
             onSubmit={async (values: { code: string }) => {
               const code = values.code.replace(/\s+/g, "");
               if (!/^\d{6,8}$/.test(code)) {
                 await showToast({
                   style: Toast.Style.Failure,
-                  title: "Enter the 6-digit code",
+                  title: `Enter the ${digits}-digit code`,
                   message: "Check your authenticator app for a fresh code.",
                 });
                 return;
@@ -48,7 +60,7 @@ export default function TotpForm({
             }}
           />
           <Action
-            title="Cancel Sign-In"
+            title={enroll ? "Back to Enrollment" : "Cancel Sign-In"}
             icon={Icon.XMarkCircle}
             onAction={onCancel}
           />
@@ -56,16 +68,22 @@ export default function TotpForm({
       }
     >
       <Form.Description
-        title={`Verify it's you — ${instance.name}`}
+        title={
+          enroll
+            ? `Confirm enrollment — ${instance.name}`
+            : `Verify it's you — ${instance.name}`
+        }
         text={
           errorMessage ??
-          `Enter the authentication code from your authenticator app for ${username}. Codes expire quickly and can only be used once — submit right away, or grab a fresh code and retry.`
+          (enroll
+            ? `Enter the current code shown in your authenticator app for the new ${username} entry. If it verifies, enrollment is confirmed and you'll sign straight in. Codes expire quickly and can only be used once — grab a fresh one and retry if needed; the QR/secret from the previous screen stays valid.`
+            : `Enter the authentication code from your authenticator app for ${username}. Codes expire quickly and can only be used once — submit right away, or grab a fresh code and retry.`)
         }
       />
       <Form.TextField
         id="code"
         title="Authentication Code"
-        placeholder="123456"
+        placeholder={placeholder}
         autoFocus
       />
     </Form>

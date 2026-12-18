@@ -118,7 +118,7 @@ export async function saveInstance(
       return {
         instance,
         outcome: "enrollment-required",
-        message: `${instance.name} needs TOTP enrollment first — open it in your browser to enroll.`,
+        message: `${instance.name} needs TOTP enrollment — run Connect to Host to enroll in Raycast (QR code + confirmation code).`,
       };
     case "redirect":
       return {
