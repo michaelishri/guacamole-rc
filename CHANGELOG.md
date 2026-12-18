@@ -1,5 +1,9 @@
 # Guacamole Changelog
 
+## 1.0.2 — 2026-12-18
+
+Maintenance re-release of 1.0.1; no functional changes.
+
 ## 1.0.1 — 2026-12-18
 
 - Connect now opens on an instance picker when the previous instance's session expired, instead of immediately demanding that instance's TOTP code; recent hosts from any instance can be picked and connect automatically after sign-in
