@@ -48,6 +48,7 @@ import {
 } from "../lib/guac/enrollment";
 import {
   autoAuthDecision,
+  SessionIntentTracker,
   type TokenProbeOutcome,
 } from "../lib/guac/sessionFlow";
 
@@ -69,6 +70,8 @@ type Phase =
 type SessionMode = "auto" | "explicit";
 
 interface PendingLogin {
+  /** Instance this attempt belongs to — auth screens render/submit for it, never for the dropdown selection. */
+  instanceId: string;
   username: string;
   password: string;
   remember: boolean;
@@ -160,9 +163,32 @@ export default function ConnectView({
     string | undefined
   >(undefined);
   const pendingConnectRef = useRef<PendingConnect | null>(null);
+  /**
+   * Instance the current session/auth attempt belongs to, set
+   * atomically with each new intent. Deliberately separate from
+   * `selectedInstanceId` (the dropdown): auth screens and host
+   * actions always use the session instance.
+   */
+  const [sessionInstanceId, setSessionInstanceId] = useState<string>("");
+  /** Generation guard: stale async continuations (superseded intents) must not mutate state. */
+  const intentRef = useRef(new SessionIntentTracker());
 
   const activeInstanceIdRef = useRef<string>("");
-  const instance = instances?.find((i) => i.id === selectedInstanceId);
+  const sessionInstance = instances?.find((i) => i.id === sessionInstanceId);
+  /** Instance an in-flight login attempt belongs to (from pending credentials), for auth screens. */
+  const authInstance = pending
+    ? (instances?.find((i) => i.id === pending.instanceId) ?? sessionInstance)
+    : sessionInstance;
+
+  function isCurrent(gen: number): boolean {
+    return intentRef.current.isCurrent(gen);
+  }
+
+  function dropStale(gen: number, where: string, instName: string): void {
+    logInfo(
+      `dropped stale ${where} gen=${gen} current=${intentRef.current.current()} instance=${instName}`,
+    );
+  }
 
   /* ---------- Keychain helpers: never let a Keychain failure kill the flow ---------- */
   async function safeGetPassword(
@@ -230,9 +256,16 @@ export default function ConnectView({
     return list;
   }
 
-  async function goToPicker(reasonInstanceId?: string): Promise<void> {
+  async function goToPicker(
+    gen: number | undefined,
+    reasonInstanceId?: string,
+  ): Promise<void> {
     if (reasonInstanceId) setNeedsAuthInstanceId(reasonInstanceId);
     await loadAllRecents();
+    if (gen !== undefined && !isCurrent(gen)) {
+      dropStale(gen, "goToPicker", reasonInstanceId ?? "(picker)");
+      return;
+    }
     logInfo(`goToPicker reasonInstance=${reasonInstanceId ?? "(none)"}`);
     setPhase("pick");
     setIsLoading(false);
@@ -260,6 +293,9 @@ export default function ConnectView({
 
   /** Escape hatch from every auth screen: abandon in-flight auth, back to the picker. */
   function switchInstance(): void {
+    // Invalidate any in-flight attempt so its late resolution cannot
+    // resurrect prompts for the abandoned instance.
+    const gen = intentRef.current.invalidate();
     pendingConnectRef.current = null;
     setPending(null);
     setEnrollmentField(undefined);
@@ -267,9 +303,10 @@ export default function ConnectView({
     setTotpError(undefined);
     setLoginError(undefined);
     setRedirectUrl("");
+    setSessionInstanceId("");
     activeInstanceIdRef.current = "";
     logInfo("switchInstance -> picker");
-    void goToPicker();
+    void goToPicker(gen);
   }
 
   async function startSession(
@@ -280,8 +317,11 @@ export default function ConnectView({
       `startSession mode=${mode} instance=${next.name} base=${next.baseUrl} authType=${next.authType}`,
     );
     if (activeInstanceIdRef.current === next.id && phase === "list") return;
+    // New intent: supersedes any in-flight attempt for another instance.
+    const gen = intentRef.current.begin();
     activeInstanceIdRef.current = next.id;
     setSelectedInstanceId(next.id);
+    setSessionInstanceId(next.id);
     setPhase("list");
     setIsLoading(true);
     setLoginError(undefined);
@@ -290,7 +330,16 @@ export default function ConnectView({
     setEnrollmentField(undefined);
     setEnrollmentError(undefined);
     setPending(null);
+    // Never show/connect the previous instance's hosts under this one.
+    setTargets([]);
+    setRecents([]);
+    setAuthToken(null);
+    setActiveDataSources([]);
     await instanceStore.setLastInstanceId(next.id).catch(() => {});
+    if (!isCurrent(gen)) {
+      dropStale(gen, "startSession(setLast)", next.name);
+      return;
+    }
     const client = new GuacClient(next.baseUrl);
 
     // 1) Cached token? (the only step auto mode is allowed to take)
@@ -302,11 +351,19 @@ export default function ConnectView({
     logInfo(
       `startSession cachedToken=${cached ? "present" : "none"} sessionDataSource=${session?.dataSource ?? "(none)"} sessionSources=[${(session?.availableDataSources ?? []).join(",")}]`,
     );
+    if (!isCurrent(gen)) {
+      dropStale(gen, "startSession(tokenFetch)", next.name);
+      return;
+    }
     let probe: TokenProbeOutcome = cached ? "expired" : "none";
     if (cached) {
       const outcome = await validateCachedToken(client, cached);
+      if (!isCurrent(gen)) {
+        dropStale(gen, "startSession(validate)", next.name);
+        return;
+      }
       if (outcome.status === "ok") {
-        await finishLogin(next, outcome.token, { keepPassword: false });
+        await finishLogin(next, outcome.token, { keepPassword: false }, gen);
         return;
       }
       if (outcome.status === "redirect" && mode === "explicit") {
@@ -335,12 +392,16 @@ export default function ConnectView({
     // through to full auth (there is no alternative to pick).
     if (mode === "auto") {
       const count = (await instanceStore.list().catch(() => [])).length || 1;
+      if (!isCurrent(gen)) {
+        dropStale(gen, "startSession(autoCount)", next.name);
+        return;
+      }
       const decision = autoAuthDecision(count, probe);
       logInfo(
         `autoAuth decision=${decision} probe=${probe} instances=${count}`,
       );
       if (decision === "pick") {
-        await goToPicker(next.id);
+        await goToPicker(gen, next.id);
         return;
       }
     }
@@ -350,6 +411,10 @@ export default function ConnectView({
     logInfo(
       `startSession keychainPassword=${savedPassword ? "present" : "none"} username=${next.username}`,
     );
+    if (!isCurrent(gen)) {
+      dropStale(gen, "startSession(keychainFetch)", next.name);
+      return;
+    }
     if (savedPassword) {
       await doPasswordLogin(
         next,
@@ -359,6 +424,8 @@ export default function ConnectView({
         true,
         undefined,
         true,
+        false,
+        gen,
       );
       return;
     }
@@ -377,7 +444,12 @@ export default function ConnectView({
       password?: string;
       remember?: boolean;
     },
+    gen: number,
   ): Promise<void> {
+    if (!isCurrent(gen)) {
+      dropStale(gen, "finishLogin(entry)", inst.name);
+      return;
+    }
     const username = token.username || opts.username || inst.username;
     let savedToKeychain = opts.keepPassword;
     if (opts.password && opts.remember) {
@@ -394,8 +466,12 @@ export default function ConnectView({
       })
       .catch(() => {});
 
+    if (!isCurrent(gen)) {
+      dropStale(gen, "finishLogin(storage)", inst.name);
+      return;
+    }
     logInfo(
-      `finishLogin username=${username} dataSource=${token.dataSource} availableDataSources=[${token.availableDataSources.join(",")}] keychainPasswordSaved=${savedToKeychain}`,
+      `finishLogin gen=${gen} username=${username} dataSource=${token.dataSource} availableDataSources=[${token.availableDataSources.join(",")}] keychainPasswordSaved=${savedToKeychain}`,
     );
     setPending(null);
     setEnrollmentField(undefined);
@@ -416,7 +492,16 @@ export default function ConnectView({
         message: "You'll be asked for the password again next time.",
       });
     }
-    const loaded = await loadTargets(inst, new GuacClient(inst.baseUrl), token);
+    const loaded = await loadTargets(
+      inst,
+      new GuacClient(inst.baseUrl),
+      token,
+      gen,
+    );
+    if (!isCurrent(gen)) {
+      dropStale(gen, "finishLogin(loadTargets)", inst.name);
+      return;
+    }
 
     // A recent host picked in the picker connects automatically once
     // its instance is signed in (resolved against the fresh list so
@@ -451,7 +536,12 @@ export default function ConnectView({
     inst: GuacInstance,
     client: GuacClient,
     token: TokenResponse,
+    gen: number,
   ): Promise<FlatTarget[]> {
+    if (!isCurrent(gen)) {
+      dropStale(gen, "loadTargets(entry)", inst.name);
+      return [];
+    }
     setIsLoading(true);
     logInfo(
       `loadTargets start instance=${inst.name} username=${token.username} sources=[${uniqueSources(token).join(",")}]`,
@@ -461,6 +551,10 @@ export default function ConnectView({
         fetchTargets(client, token),
         recentStore.list(inst.id),
       ]);
+      if (!isCurrent(gen)) {
+        dropStale(gen, "loadTargets(fetch)", inst.name);
+        return [];
+      }
       logInfo(
         `loadTargets done targets=${list.length} recents=${recentList.length}`,
       );
@@ -469,6 +563,10 @@ export default function ConnectView({
       setRecents(recentList);
       return list;
     } catch (err) {
+      if (!isCurrent(gen)) {
+        dropStale(gen, "loadTargets(error)", inst.name);
+        return [];
+      }
       logError("loadTargets failed", err);
       if (err instanceof GuacApiError && err.isInvalidCredentials) {
         await safeDeleteToken(inst.id, token.username || inst.username);
@@ -488,7 +586,8 @@ export default function ConnectView({
         setRecents(await recentStore.list(inst.id));
       }
     } finally {
-      setIsLoading(false);
+      // A superseded attempt must not clear the newer attempt's spinner.
+      if (isCurrent(gen)) setIsLoading(false);
     }
     return [];
   }
@@ -501,19 +600,29 @@ export default function ConnectView({
     fromKeychain: boolean,
     wasTotpAttempt: boolean,
     enrollmentAttempt = false,
+    gen: number,
   ): Promise<void> {
+    if (!isCurrent(gen)) {
+      dropStale(gen, "handleOutcome(entry)", inst.name);
+      return;
+    }
     logInfo(
-      `handleOutcome status=${outcome.status} wasTotpAttempt=${wasTotpAttempt} enrollmentAttempt=${enrollmentAttempt} username=${creds.username}`,
+      `handleOutcome gen=${gen} status=${outcome.status} wasTotpAttempt=${wasTotpAttempt} enrollmentAttempt=${enrollmentAttempt} username=${creds.username} instance=${inst.name}`,
     );
     switch (outcome.status) {
       case "ok":
-        await finishLogin(inst, outcome.token, {
-          keepPassword: !wasTotpAttempt,
-          username: creds.username,
-          password: creds.password,
-          remember: creds.remember,
-        });
-        if (enrollmentAttempt) {
+        await finishLogin(
+          inst,
+          outcome.token,
+          {
+            keepPassword: !wasTotpAttempt,
+            username: creds.username,
+            password: creds.password,
+            remember: creds.remember,
+          },
+          gen,
+        );
+        if (enrollmentAttempt && isCurrent(gen)) {
           await showToast({
             style: Toast.Style.Success,
             title: "TOTP enrollment complete",
@@ -586,6 +695,10 @@ export default function ConnectView({
               "Guacamole no longer accepts it — the saved copy was removed.",
           });
         }
+        if (!isCurrent(gen)) {
+          dropStale(gen, "handleOutcome(invalid)", inst.name);
+          return;
+        }
         setPending(null);
         setLoginError(
           "Guacamole rejected those credentials. Check the username and password.",
@@ -600,6 +713,10 @@ export default function ConnectView({
           title: "Sign-in failed",
           message: scrubSecrets(outcome.error.message),
         });
+        if (!isCurrent(gen)) {
+          dropStale(gen, "handleOutcome(error)", inst.name);
+          return;
+        }
         if (enrollmentAttempt) {
           // Wrong enrollment codes come back as generic errors
           // (e.g. "Provided TOTP code is not valid"), not
@@ -628,12 +745,24 @@ export default function ConnectView({
     totpCode: string | undefined,
     fromKeychain = false,
     enrollmentAttempt = false,
+    gen?: number,
   ): Promise<void> {
+    // Form submits belong to the current intent; startSession passes its gen explicitly.
+    const attemptGen = gen ?? intentRef.current.current();
     setIsLoading(true);
-    const creds: PendingLogin = { username, password, remember };
+    const creds: PendingLogin = {
+      instanceId: inst.id,
+      username,
+      password,
+      remember,
+    };
     const outcome = totpCode
       ? await attemptLoginWithTotpCode(client, username, password, totpCode)
       : await attemptLogin(client, username, password);
+    if (!isCurrent(attemptGen)) {
+      dropStale(attemptGen, "doPasswordLogin(outcome)", inst.name);
+      return;
+    }
     await handleOutcome(
       inst,
       client,
@@ -642,6 +771,7 @@ export default function ConnectView({
       fromKeychain,
       Boolean(totpCode),
       enrollmentAttempt,
+      attemptGen,
     );
   }
 
@@ -694,6 +824,17 @@ export default function ConnectView({
       await showToast({ style: Toast.Style.Failure, title: "Not signed in" });
       return;
     }
+    if (sessionInstanceId && inst.id !== sessionInstanceId) {
+      logInfo(
+        `dropped stale connectTo instance=${inst.name} sessionInstanceId=${sessionInstanceId}`,
+      );
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Instance changed",
+        message: "That host belongs to the previous instance — pick it again.",
+      });
+      return;
+    }
     if (prefs.confirmBeforeLaunch) {
       const confirmed = await confirmAlert({
         title: `Connect to ${target.name}?`,
@@ -704,6 +845,7 @@ export default function ConnectView({
     }
     await recentStore.record(inst.id, target);
     setRecents(await recentStore.list(inst.id));
+    await loadAllRecents();
     logInfo(
       `connectTo instance=${inst.name} target=${target.name} protocol=${target.protocol} type=${target.type} dataSource=${target.dataSource || dataSource} id=${target.id}`,
     );
@@ -922,16 +1064,16 @@ export default function ConnectView({
     );
   }
 
-  if (instance && phase === "login") {
+  if (authInstance && phase === "login") {
     return (
       <LoginForm
-        instance={instance}
+        instance={authInstance}
         errorMessage={loginError}
         onSwitchInstance={switchInstance}
         onSubmit={async (values) => {
           await doPasswordLogin(
-            instance,
-            new GuacClient(instance.baseUrl),
+            authInstance,
+            new GuacClient(authInstance.baseUrl),
             values.username.trim(),
             values.password,
             values.remember,
@@ -942,17 +1084,17 @@ export default function ConnectView({
     );
   }
 
-  if (instance && phase === "totp" && pending) {
+  if (authInstance && phase === "totp" && pending) {
     return (
       <TotpForm
-        instance={instance}
+        instance={authInstance}
         username={pending.username}
         errorMessage={totpError}
         onSwitchInstance={switchInstance}
         onSubmit={async (code) => {
           await doPasswordLogin(
-            instance,
-            new GuacClient(instance.baseUrl),
+            authInstance,
+            new GuacClient(authInstance.baseUrl),
             pending.username,
             pending.password,
             pending.remember,
@@ -968,11 +1110,11 @@ export default function ConnectView({
     );
   }
 
-  if (instance && phase === "enrollment") {
+  if (authInstance && phase === "enrollment") {
     const info = enrollmentFromField(enrollmentField, pending?.username);
     return (
       <EnrollmentView
-        instance={instance}
+        instance={authInstance}
         info={info}
         onSwitchInstance={switchInstance}
         onConfirm={() => {
@@ -992,20 +1134,20 @@ export default function ConnectView({
     );
   }
 
-  if (instance && phase === "enrollment-confirm" && pending) {
+  if (authInstance && phase === "enrollment-confirm" && pending) {
     const info = enrollmentFromField(enrollmentField, pending.username);
     return (
       <TotpForm
         mode="enroll"
         digits={info.digits}
-        instance={instance}
+        instance={authInstance}
         username={pending.username}
         errorMessage={enrollmentError}
         onSwitchInstance={switchInstance}
         onSubmit={async (code) => {
           await doPasswordLogin(
-            instance,
-            new GuacClient(instance.baseUrl),
+            authInstance,
+            new GuacClient(authInstance.baseUrl),
             pending.username,
             pending.password,
             pending.remember,
@@ -1022,11 +1164,11 @@ export default function ConnectView({
     );
   }
 
-  if (instance && phase === "redirect") {
+  if (sessionInstance && phase === "redirect") {
     return (
       <Detail
         markdown={[
-          `# Browser sign-in required — ${instance.name}`,
+          `# Browser sign-in required — ${sessionInstance.name}`,
           "",
           `This instance requires Duo / single sign-on, which must happen in a browser. Open the sign-in page, complete it there, then run Connect again.`,
           "",
@@ -1036,7 +1178,7 @@ export default function ConnectView({
           <ActionPanel>
             <Action.OpenInBrowser
               title="Continue in Browser"
-              url={redirectUrl || buildHomeUrl(instance.baseUrl)}
+              url={redirectUrl || buildHomeUrl(sessionInstance.baseUrl)}
             />
             <Action
               title="Back to Sign-In"
@@ -1137,7 +1279,9 @@ export default function ConnectView({
     <List
       isLoading={isLoading || !instances}
       searchBarPlaceholder={
-        instance ? `Search hosts on ${instance.name}…` : "Search hosts…"
+        sessionInstance
+          ? `Search hosts on ${sessionInstance.name}…`
+          : "Search hosts…"
       }
       searchBarAccessory={
         instances && instances.length > 1 ? (
@@ -1157,7 +1301,7 @@ export default function ConnectView({
       }
     >
       {visibleRecents.length > 0 ? (
-        <List.Section title="Recent" subtitle={instance?.name}>
+        <List.Section title="Recent" subtitle={sessionInstance?.name}>
           {visibleRecents.map((r) => {
             const missing =
               targets.length > 0 &&
@@ -1181,7 +1325,9 @@ export default function ConnectView({
                   { text: r.protocol.toUpperCase() },
                 ]}
                 actions={
-                  instance ? itemActions(instance, target, r) : undefined
+                  sessionInstance
+                    ? itemActions(sessionInstance, target, r)
+                    : undefined
                 }
               />
             );
@@ -1191,7 +1337,11 @@ export default function ConnectView({
 
       {!recentsOnly && allTargets.length > 0 ? (
         <List.Section
-          title={instance ? `All Hosts — ${instance.name}` : "All Hosts"}
+          title={
+            sessionInstance
+              ? `All Hosts — ${sessionInstance.name}`
+              : "All Hosts"
+          }
         >
           {allTargets.map((t) => (
             <List.Item
@@ -1206,13 +1356,15 @@ export default function ConnectView({
                   : []),
                 { text: t.protocol.toUpperCase() },
               ]}
-              actions={instance ? itemActions(instance, t) : undefined}
+              actions={
+                sessionInstance ? itemActions(sessionInstance, t) : undefined
+              }
             />
           ))}
         </List.Section>
       ) : null}
 
-      {instance &&
+      {sessionInstance &&
       !isLoading &&
       targets.length === 0 &&
       recents.length === 0 ? (
@@ -1221,8 +1373,8 @@ export default function ConnectView({
           title={fetchError ? "Couldn't load hosts" : "No hosts returned"}
           description={
             fetchError
-              ? `Loading hosts from ${instance.name} failed: ${fetchError}\n\nData sources queried: ${activeDataSources.join(", ") || dataSource}. Full details are in the 'npm run dev' console (lines prefixed [guacamole]).`
-              : `Guacamole returned 0 connections for ${instance.username} across data source(s): ${activeDataSources.join(", ") || dataSource}. Check in the Guacamole web UI that this account can see connections, and that connections exist under those data sources — then reload. Details are in the 'npm run dev' console ([guacamole] lines).`
+              ? `Loading hosts from ${sessionInstance.name} failed: ${fetchError}\n\nData sources queried: ${activeDataSources.join(", ") || dataSource}. Full details are in the 'npm run dev' console (lines prefixed [guacamole]).`
+              : `Guacamole returned 0 connections for ${sessionInstance.username} across data source(s): ${activeDataSources.join(", ") || dataSource}. Check in the Guacamole web UI that this account can see connections, and that connections exist under those data sources — then reload. Details are in the 'npm run dev' console ([guacamole] lines).`
           }
           actions={
             <ActionPanel>
@@ -1231,19 +1383,22 @@ export default function ConnectView({
                 icon={Icon.ArrowClockwise}
                 onAction={() => {
                   activeInstanceIdRef.current = "";
-                  void startSession(instance);
+                  void startSession(sessionInstance);
                 }}
               />
               <Action.OpenInBrowser
                 title="Open Instance Home"
-                url={buildHomeUrl(instance.baseUrl, authToken ?? undefined)}
+                url={buildHomeUrl(
+                  sessionInstance.baseUrl,
+                  authToken ?? undefined,
+                )}
               />
             </ActionPanel>
           }
         />
       ) : null}
 
-      {recentsOnly && instance && !isLoading && recents.length === 0 ? (
+      {recentsOnly && sessionInstance && !isLoading && recents.length === 0 ? (
         <List.EmptyView
           icon={Icon.Clock}
           title="No recent hosts yet"
@@ -1252,7 +1407,10 @@ export default function ConnectView({
             <ActionPanel>
               <Action.OpenInBrowser
                 title="Open Instance Home"
-                url={buildHomeUrl(instance.baseUrl, authToken ?? undefined)}
+                url={buildHomeUrl(
+                  sessionInstance.baseUrl,
+                  authToken ?? undefined,
+                )}
               />
             </ActionPanel>
           }
