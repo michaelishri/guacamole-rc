@@ -1,4 +1,11 @@
-import { Action, ActionPanel, Form, showToast, Toast } from "@raycast/api";
+import {
+  Action,
+  ActionPanel,
+  Form,
+  Icon,
+  showToast,
+  Toast,
+} from "@raycast/api";
 import type { GuacInstance } from "../types";
 
 export interface LoginFormValues {
@@ -18,10 +25,13 @@ export default function LoginForm({
   instance,
   errorMessage,
   onSubmit,
+  onSwitchInstance,
 }: {
   instance: GuacInstance;
   errorMessage?: string;
   onSubmit: (values: LoginFormValues) => void | Promise<void>;
+  /** Escape hatch: abandon this instance and return to the picker. */
+  onSwitchInstance?: () => void;
 }) {
   return (
     <Form
@@ -47,6 +57,14 @@ export default function LoginForm({
               await onSubmit(values);
             }}
           />
+          {onSwitchInstance ? (
+            <Action
+              title="Switch Instance"
+              icon={Icon.ArrowLeft}
+              shortcut={{ modifiers: ["cmd", "shift"], key: "i" }}
+              onAction={onSwitchInstance}
+            />
+          ) : null}
         </ActionPanel>
       }
     >

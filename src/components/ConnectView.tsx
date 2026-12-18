@@ -46,6 +46,10 @@ import {
   enrollmentFromField,
   enrollmentPresence,
 } from "../lib/guac/enrollment";
+import {
+  autoAuthDecision,
+  type TokenProbeOutcome,
+} from "../lib/guac/sessionFlow";
 
 interface ExtensionPreferences {
   browserApp?: Application;
@@ -53,12 +57,28 @@ interface ExtensionPreferences {
 }
 
 type Phase =
-  "list" | "login" | "totp" | "enrollment" | "enrollment-confirm" | "redirect";
+  | "list"
+  | "login"
+  | "totp"
+  | "enrollment"
+  | "enrollment-confirm"
+  | "redirect"
+  | "pick";
+
+/** Auth intent: "auto" only probes the cached token; "explicit" runs the full cascade. */
+type SessionMode = "auto" | "explicit";
 
 interface PendingLogin {
   username: string;
   password: string;
   remember: boolean;
+}
+
+/** A recent host picked before auth; auto-connected once its instance signs in. */
+interface PendingConnect {
+  instanceId: string;
+  type: "c" | "g";
+  connectionId: string;
 }
 
 function protocolIcon(protocol: string): Icon {
@@ -92,10 +112,16 @@ function timeAgo(ts: number): string {
 }
 
 /**
- * Main Connect flow + auth state machine:
- * cached token → Keychain password → (TOTP prompt) → host list.
- * First-time TOTP enrollment is completed in-extension (material
- * view → confirm code); REDIRECT (Duo/SSO) diverts to the browser.
+ * Main Connect flow + auth state machine.
+ *
+ * Opening the command runs in "auto" mode: only the preferred
+ * instance's cached token is probed silently. If it is gone, the
+ * user lands on the instance picker — password/TOTP prompts are
+ * never sprung for an instance the user did not choose. Picking an
+ * instance (or a recent host, which auto-connects after sign-in)
+ * runs "explicit" mode: cached token → Keychain password → TOTP /
+ * enrollment → host list. Every auth screen offers Switch Instance
+ * back to the picker. REDIRECT (Duo/SSO) diverts to the browser.
  */
 export default function ConnectView({
   recentsOnly = false,
@@ -127,6 +153,13 @@ export default function ConnectView({
   const [enrollmentError, setEnrollmentError] = useState<string | undefined>(
     undefined,
   );
+  /** Recents across all instances, for the picker. */
+  const [allRecents, setAllRecents] = useState<RecentConnection[]>([]);
+  /** Instance whose cached session was found expired on auto-probe (picker badge). */
+  const [needsAuthInstanceId, setNeedsAuthInstanceId] = useState<
+    string | undefined
+  >(undefined);
+  const pendingConnectRef = useRef<PendingConnect | null>(null);
 
   const activeInstanceIdRef = useRef<string>("");
   const instance = instances?.find((i) => i.id === selectedInstanceId);
@@ -191,9 +224,60 @@ export default function ConnectView({
     return list;
   }
 
-  async function startSession(next: GuacInstance): Promise<void> {
+  async function loadAllRecents(): Promise<RecentConnection[]> {
+    const list = await recentStore.list().catch(() => [] as RecentConnection[]);
+    setAllRecents(list);
+    return list;
+  }
+
+  async function goToPicker(reasonInstanceId?: string): Promise<void> {
+    if (reasonInstanceId) setNeedsAuthInstanceId(reasonInstanceId);
+    await loadAllRecents();
+    logInfo(`goToPicker reasonInstance=${reasonInstanceId ?? "(none)"}`);
+    setPhase("pick");
+    setIsLoading(false);
+  }
+
+  /** Explicit pick from the picker: sign in to this instance, then show its hosts. */
+  function pickInstance(inst: GuacInstance): void {
+    pendingConnectRef.current = null;
+    logInfo(`pickInstance instance=${inst.name}`);
+    void startSession(inst, "explicit");
+  }
+
+  /** Explicit pick of a recent host: sign in to its instance, then auto-connect. */
+  function pickRecent(r: RecentConnection): void {
+    const inst = instances?.find((i) => i.id === r.instanceId);
+    if (!inst) return;
+    pendingConnectRef.current = {
+      instanceId: r.instanceId,
+      type: r.type,
+      connectionId: r.connectionId,
+    };
+    logInfo(`pickRecent instance=${inst.name} target=${r.name}`);
+    void startSession(inst, "explicit");
+  }
+
+  /** Escape hatch from every auth screen: abandon in-flight auth, back to the picker. */
+  function switchInstance(): void {
+    pendingConnectRef.current = null;
+    setPending(null);
+    setEnrollmentField(undefined);
+    setEnrollmentError(undefined);
+    setTotpError(undefined);
+    setLoginError(undefined);
+    setRedirectUrl("");
+    activeInstanceIdRef.current = "";
+    logInfo("switchInstance -> picker");
+    void goToPicker();
+  }
+
+  async function startSession(
+    next: GuacInstance,
+    mode: SessionMode = "explicit",
+  ): Promise<void> {
     logInfo(
-      `startSession instance=${next.name} base=${next.baseUrl} authType=${next.authType}`,
+      `startSession mode=${mode} instance=${next.name} base=${next.baseUrl} authType=${next.authType}`,
     );
     if (activeInstanceIdRef.current === next.id && phase === "list") return;
     activeInstanceIdRef.current = next.id;
@@ -209,7 +293,7 @@ export default function ConnectView({
     await instanceStore.setLastInstanceId(next.id).catch(() => {});
     const client = new GuacClient(next.baseUrl);
 
-    // 1) Cached token?
+    // 1) Cached token? (the only step auto mode is allowed to take)
     const session = await instanceStore
       .getSession(next.id)
       .catch(() => undefined);
@@ -218,13 +302,14 @@ export default function ConnectView({
     logInfo(
       `startSession cachedToken=${cached ? "present" : "none"} sessionDataSource=${session?.dataSource ?? "(none)"} sessionSources=[${(session?.availableDataSources ?? []).join(",")}]`,
     );
+    let probe: TokenProbeOutcome = cached ? "expired" : "none";
     if (cached) {
       const outcome = await validateCachedToken(client, cached);
       if (outcome.status === "ok") {
         await finishLogin(next, outcome.token, { keepPassword: false });
         return;
       }
-      if (outcome.status === "redirect") {
+      if (outcome.status === "redirect" && mode === "explicit") {
         setRedirectUrl(outcome.url);
         setPhase("redirect");
         setIsLoading(false);
@@ -235,13 +320,29 @@ export default function ConnectView({
         await instanceStore.clearSession(next.id).catch(() => {});
       }
       if (outcome.status === "error") {
+        probe = "error";
         await showToast({
           style: Toast.Style.Failure,
           title: "Could not validate saved session",
           message: scrubSecrets(outcome.error.message),
         });
       }
-      // needs-totp / enrollment on reauth are not expected; fall through to password.
+      // needs-totp / enrollment on reauth are not expected; probe stays "expired".
+    }
+
+    // Auto mode stops here: never spring password/TOTP prompts for an
+    // instance the user did not choose. Single-instance setups fall
+    // through to full auth (there is no alternative to pick).
+    if (mode === "auto") {
+      const count = (await instanceStore.list().catch(() => [])).length || 1;
+      const decision = autoAuthDecision(count, probe);
+      logInfo(
+        `autoAuth decision=${decision} probe=${probe} instances=${count}`,
+      );
+      if (decision === "pick") {
+        await goToPicker(next.id);
+        return;
+      }
     }
 
     // 2) Keychain password?
@@ -299,6 +400,7 @@ export default function ConnectView({
     setPending(null);
     setEnrollmentField(undefined);
     setEnrollmentError(undefined);
+    setNeedsAuthInstanceId(undefined);
     setAuthToken(token.authToken);
     setDataSource(token.dataSource);
     setActiveDataSources(uniqueSources(token));
@@ -314,14 +416,42 @@ export default function ConnectView({
         message: "You'll be asked for the password again next time.",
       });
     }
-    await loadTargets(inst, new GuacClient(inst.baseUrl), token);
+    const loaded = await loadTargets(inst, new GuacClient(inst.baseUrl), token);
+
+    // A recent host picked in the picker connects automatically once
+    // its instance is signed in (resolved against the fresh list so
+    // the data source is correct). Token passed explicitly because
+    // authToken state has not re-rendered yet.
+    const pendingConnect = pendingConnectRef.current;
+    if (pendingConnect && pendingConnect.instanceId === inst.id) {
+      pendingConnectRef.current = null;
+      const target = loaded.find(
+        (t) =>
+          t.type === pendingConnect.type &&
+          t.id === pendingConnect.connectionId,
+      );
+      if (target) {
+        logInfo(
+          `auto-connect pending target=${target.name} type=${target.type} dataSource=${target.dataSource}`,
+        );
+        await connectTo(inst, target, token.authToken);
+      } else {
+        logInfo("auto-connect target no longer in host list");
+        await showToast({
+          style: Toast.Style.Failure,
+          title: "Host no longer available",
+          message:
+            "Signed in, but that recent host is not in the current host list.",
+        });
+      }
+    }
   }
 
   async function loadTargets(
     inst: GuacInstance,
     client: GuacClient,
     token: TokenResponse,
-  ): Promise<void> {
+  ): Promise<FlatTarget[]> {
     setIsLoading(true);
     logInfo(
       `loadTargets start instance=${inst.name} username=${token.username} sources=[${uniqueSources(token).join(",")}]`,
@@ -337,6 +467,7 @@ export default function ConnectView({
       setFetchError(undefined);
       setTargets(list);
       setRecents(recentList);
+      return list;
     } catch (err) {
       logError("loadTargets failed", err);
       if (err instanceof GuacApiError && err.isInvalidCredentials) {
@@ -359,6 +490,7 @@ export default function ConnectView({
     } finally {
       setIsLoading(false);
     }
+    return [];
   }
 
   async function handleOutcome(
@@ -530,7 +662,9 @@ export default function ConnectView({
         list.find((i) => i.id === lastId) ??
         list.find((i) => i.isDefault) ??
         list[0];
-      await startSession(preferred);
+      // Auto mode: silently probe the cached token only. If it is
+      // gone, the picker decides — never an unbidden TOTP prompt.
+      await startSession(preferred, "auto");
     })();
     return () => {
       cancelled = true;
@@ -553,8 +687,10 @@ export default function ConnectView({
   async function connectTo(
     inst: GuacInstance,
     target: FlatTarget,
+    tokenOverride?: string,
   ): Promise<void> {
-    if (!authToken) {
+    const token = tokenOverride ?? authToken;
+    if (!token) {
       await showToast({ style: Toast.Style.Failure, title: "Not signed in" });
       return;
     }
@@ -571,7 +707,7 @@ export default function ConnectView({
     logInfo(
       `connectTo instance=${inst.name} target=${target.name} protocol=${target.protocol} type=${target.type} dataSource=${target.dataSource || dataSource} id=${target.id}`,
     );
-    const url = buildClientUrl(inst.baseUrl, authToken, {
+    const url = buildClientUrl(inst.baseUrl, token, {
       id: target.id,
       type: target.type,
       dataSource: target.dataSource || dataSource,
@@ -599,11 +735,13 @@ export default function ConnectView({
       !r.pinned,
     );
     setRecents(await recentStore.list(r.instanceId));
+    await loadAllRecents();
   }
 
   async function removeRecent(r: RecentConnection): Promise<void> {
     await recentStore.remove(r.instanceId, r.type, r.connectionId);
     setRecents(await recentStore.list(r.instanceId));
+    await loadAllRecents();
   }
 
   function showDetails(inst: GuacInstance, target: FlatTarget): void {
@@ -685,11 +823,111 @@ export default function ConnectView({
     );
   }
 
+  if (phase === "pick" && instances) {
+    return (
+      <List
+        isLoading={isLoading}
+        searchBarPlaceholder="Choose a Guacamole instance or recent host…"
+      >
+        {!recentsOnly ? (
+          <List.Section title="Instances">
+            {instances.map((inst) => (
+              <List.Item
+                key={inst.id}
+                id={inst.id}
+                title={inst.name}
+                subtitle={inst.baseUrl}
+                icon={{
+                  source: inst.isDefault ? Icon.Star : Icon.Desktop,
+                }}
+                accessories={[
+                  ...(inst.id === needsAuthInstanceId
+                    ? [{ text: "Sign-in required" }]
+                    : []),
+                  { text: inst.username },
+                  {
+                    text:
+                      inst.authType === "password-totp"
+                        ? "TOTP"
+                        : inst.authType === "password"
+                          ? "Password"
+                          : "SSO",
+                  },
+                ]}
+                actions={
+                  <ActionPanel>
+                    <Action
+                      title="Sign in & Show Hosts"
+                      icon={Icon.Play}
+                      onAction={() => pickInstance(inst)}
+                    />
+                    <Action.OpenInBrowser
+                      title="Open in Browser"
+                      url={buildHomeUrl(inst.baseUrl)}
+                    />
+                  </ActionPanel>
+                }
+              />
+            ))}
+          </List.Section>
+        ) : null}
+        {allRecents.length > 0 ? (
+          <List.Section title="Recent Hosts">
+            {allRecents.map((r) => {
+              const inst = instances.find((i) => i.id === r.instanceId);
+              return (
+                <List.Item
+                  key={`${r.instanceId}:${r.type}:${r.connectionId}`}
+                  id={`${r.instanceId}:${r.type}:${r.connectionId}`}
+                  title={r.name}
+                  subtitle={
+                    inst
+                      ? `${inst.name}${r.groupPath ? ` · ${r.groupPath}` : ""}`
+                      : r.groupPath || undefined
+                  }
+                  icon={{ source: protocolIcon(r.protocol) }}
+                  accessories={[
+                    ...(r.pinned
+                      ? [{ icon: Icon.Pin, tooltip: "Pinned" }]
+                      : []),
+                    { text: timeAgo(r.lastUsedAt) },
+                    { text: r.protocol.toUpperCase() },
+                  ]}
+                  actions={
+                    <ActionPanel>
+                      <Action
+                        title="Connect"
+                        icon={Icon.Play}
+                        onAction={() => pickRecent(r)}
+                      />
+                      <Action
+                        title={r.pinned ? "Unpin from Recent" : "Pin to Recent"}
+                        icon={r.pinned ? Icon.PinDisabled : Icon.Pin}
+                        onAction={() => void togglePin(r)}
+                      />
+                      <Action
+                        title="Remove from Recent"
+                        icon={Icon.Trash}
+                        style={Action.Style.Destructive}
+                        onAction={() => void removeRecent(r)}
+                      />
+                    </ActionPanel>
+                  }
+                />
+              );
+            })}
+          </List.Section>
+        ) : null}
+      </List>
+    );
+  }
+
   if (instance && phase === "login") {
     return (
       <LoginForm
         instance={instance}
         errorMessage={loginError}
+        onSwitchInstance={switchInstance}
         onSubmit={async (values) => {
           await doPasswordLogin(
             instance,
@@ -710,6 +948,7 @@ export default function ConnectView({
         instance={instance}
         username={pending.username}
         errorMessage={totpError}
+        onSwitchInstance={switchInstance}
         onSubmit={async (code) => {
           await doPasswordLogin(
             instance,
@@ -735,6 +974,7 @@ export default function ConnectView({
       <EnrollmentView
         instance={instance}
         info={info}
+        onSwitchInstance={switchInstance}
         onConfirm={() => {
           setEnrollmentError(undefined);
           setPhase("enrollment-confirm");
@@ -761,6 +1001,7 @@ export default function ConnectView({
         instance={instance}
         username={pending.username}
         errorMessage={enrollmentError}
+        onSwitchInstance={switchInstance}
         onSubmit={async (code) => {
           await doPasswordLogin(
             instance,
@@ -801,6 +1042,12 @@ export default function ConnectView({
               title="Back to Sign-In"
               icon={Icon.ArrowLeft}
               onAction={() => setPhase("login")}
+            />
+            <Action
+              title="Switch Instance"
+              icon={Icon.ArrowLeft}
+              shortcut={{ modifiers: ["cmd", "shift"], key: "i" }}
+              onAction={switchInstance}
             />
           </ActionPanel>
         }

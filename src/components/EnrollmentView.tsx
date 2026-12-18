@@ -20,11 +20,14 @@ export default function EnrollmentView({
   info,
   onConfirm,
   onCancel,
+  onSwitchInstance,
 }: {
   instance: GuacInstance;
   info: EnrollmentInfo;
   onConfirm: () => void;
   onCancel: () => void;
+  /** Escape hatch: abandon enrollment here and return to the picker. */
+  onSwitchInstance?: () => void;
 }) {
   const account = info.username ?? instance.username;
   return (
@@ -93,6 +96,14 @@ export default function EnrollmentView({
             title="Enroll in Browser Instead"
             url={buildHomeUrl(instance.baseUrl)}
           />
+          {onSwitchInstance ? (
+            <Action
+              title="Switch Instance"
+              icon={Icon.ArrowLeft}
+              shortcut={{ modifiers: ["cmd", "shift"], key: "i" }}
+              onAction={onSwitchInstance}
+            />
+          ) : null}
           <Action
             title="Cancel Enrollment"
             icon={Icon.XMarkCircle}
