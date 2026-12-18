@@ -25,6 +25,7 @@ export default function TotpForm({
   errorMessage,
   onSubmit,
   onCancel,
+  onSwitchInstance,
   mode = "verify",
   digits = 6,
 }: {
@@ -33,6 +34,8 @@ export default function TotpForm({
   errorMessage?: string;
   onSubmit: (code: string) => void | Promise<void>;
   onCancel: () => void;
+  /** Escape hatch: abandon this instance and return to the picker. */
+  onSwitchInstance?: () => void;
   mode?: "verify" | "enroll";
   digits?: number;
 }) {
@@ -64,6 +67,14 @@ export default function TotpForm({
             icon={Icon.XMarkCircle}
             onAction={onCancel}
           />
+          {onSwitchInstance ? (
+            <Action
+              title="Switch Instance"
+              icon={Icon.ArrowLeft}
+              shortcut={{ modifiers: ["cmd", "shift"], key: "i" }}
+              onAction={onSwitchInstance}
+            />
+          ) : null}
         </ActionPanel>
       }
     >

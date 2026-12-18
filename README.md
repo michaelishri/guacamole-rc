@@ -4,7 +4,7 @@ Connect to [Apache Guacamole](https://guacamole.apache.org/) hosts (RDP, SSH, VN
 
 ## Commands
 
-- **Connect to Host** — instance picker + search over your Guacamole connections. Recently used (and pinned) hosts appear at the top.
+- **Connect to Host** — opens silently on your last instance if its session token is still valid. If it expired, you pick an instance (or a recent host, which connects after sign-in) first — TOTP is only asked for after you choose. Every sign-in screen has a **Switch Instance** escape back to the picker. Recently used (and pinned) hosts appear at the top of the host list.
 - **Recent Hosts** — just your recent/pinned hosts.
 - **Manage Instances** — add, edit, delete, and test multiple Guacamole instances (different servers, accounts, and sign-in methods).
 
